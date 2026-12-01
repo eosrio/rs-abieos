@@ -1,4 +1,5 @@
-use super::crypto::{KeyKind, read_key_like, write_key_like};
+use super::config::CodecOptions;
+use super::crypto::{KeyKind, read_key_like_with_config, write_key_like_with_config};
 use super::hex::{hex_decode, hex_encode};
 use super::json::{Json, quote_json};
 use super::name::{name_to_string_value, string_to_name_value};
@@ -146,7 +147,13 @@ fn parse_uint_range(value: &Json, max: u128) -> Result<u128, String> {
     }
 }
 
-pub(crate) fn write_builtin(type_name: &str, value: &Json, w: &mut Writer) -> Result<(), String> {
+pub(crate) fn write_builtin(
+    type_name: &str,
+    value: &Json,
+    w: &mut Writer,
+    opts: &CodecOptions,
+    strict_write: bool,
+) -> Result<(), String> {
     match type_name {
         "bool" => match value {
             Json::Bool(v) => {
@@ -226,8 +233,9 @@ pub(crate) fn write_builtin(type_name: &str, value: &Json, w: &mut Writer) -> Re
             Ok(())
         }
         "block_timestamp" | "block_timestamp_type" => {
-            let us = parse_time_microseconds(value.as_str_like()?)? as i64;
-            let slot = ((us / 1000 - 946_684_800_000i64) / 500) as u32;
+            let slot = opts
+                .block_timestamp
+                .parse_slot_with_mode(value.as_str_like()?, strict_write)?;
             w.u32(slot);
             Ok(())
         }
@@ -282,9 +290,15 @@ pub(crate) fn write_builtin(type_name: &str, value: &Json, w: &mut Writer) -> Re
             w.write(&bits);
             Ok(())
         }
-        "public_key" => write_key_like(value.as_str_like()?, w, KeyKind::Public),
-        "private_key" => write_key_like(value.as_str_like()?, w, KeyKind::Private),
-        "signature" => write_key_like(value.as_str_like()?, w, KeyKind::Signature),
+        "public_key" => {
+            write_key_like_with_config(value.as_str_like()?, w, KeyKind::Public, &opts.keys)
+        }
+        "private_key" => {
+            write_key_like_with_config(value.as_str_like()?, w, KeyKind::Private, &opts.keys)
+        }
+        "signature" => {
+            write_key_like_with_config(value.as_str_like()?, w, KeyKind::Signature, &opts.keys)
+        }
         _ => Err(format!("unsupported builtin type \"{}\"", type_name)),
     }
 }
@@ -392,9 +406,17 @@ pub(crate) fn read_builtin(
     type_name: &str,
     r: &mut Reader,
     out: &mut String,
+    opts: &CodecOptions,
+    strict_read: bool,
 ) -> Result<(), String> {
     match type_name {
-        "bool" => out.push_str(if r.byte()? != 0 { "true" } else { "false" }),
+        "bool" => {
+            let b = r.byte()?;
+            if strict_read && b > 1 {
+                return Err(format!("invalid boolean byte 0x{b:02x} (expected 0 or 1)"));
+            }
+            out.push_str(if b != 0 { "true" } else { "false" });
+        }
         "int8" => out.push_str(&(r.byte()? as i8).to_string()),
         "uint8" => out.push_str(&r.byte()?.to_string()),
         "int16" => out.push_str(&r.i16()?.to_string()),
@@ -405,9 +427,9 @@ pub(crate) fn read_builtin(
         "uint64" => quote_json(&r.u64()?.to_string(), out),
         "int128" => quote_json(&r.i128()?.to_string(), out),
         "uint128" => quote_json(&r.u128()?.to_string(), out),
-        "varuint32" => out.push_str(&r.varuint32()?.to_string()),
+        "varuint32" => out.push_str(&r.varuint32_with_mode(strict_read)?.to_string()),
         "varint32" => {
-            let v = r.varuint32()?;
+            let v = r.varuint32_with_mode(strict_read)?;
             let n = ((v >> 1) as i32) ^ (-((v & 1) as i32));
             out.push_str(&n.to_string());
         }
@@ -417,12 +439,17 @@ pub(crate) fn read_builtin(
         "time_point" => quote_json(&format_time_microseconds(r.i64()? as u64), out),
         "time_point_sec" => quote_json(&format_time_microseconds(r.u32()? as u64 * 1_000_000), out),
         "block_timestamp" | "block_timestamp_type" => {
-            let ms = r.u32()? as u64 * 500 + 946_684_800_000u64;
-            quote_json(&format_time_microseconds(ms * 1000), out);
+            let slot = r.u32()?;
+            quote_json(
+                &opts
+                    .block_timestamp
+                    .format_slot_with_mode(slot, strict_read)?,
+                out,
+            );
         }
         "name" => quote_json(&name_to_string_value(r.u64()?), out),
-        "string" => quote_json(&r.string()?, out),
-        "bytes" => quote_json(&hex_encode(&r.bytes_vec()?), out),
+        "string" => quote_json(&r.string_with_mode(strict_read)?, out),
+        "bytes" => quote_json(&hex_encode(&r.bytes_vec_with_mode(strict_read)?), out),
         "checksum160" => quote_json(&hex_encode(r.read(20)?), out),
         "checksum256" => quote_json(&hex_encode(r.read(32)?), out),
         "checksum512" => quote_json(&hex_encode(r.read(64)?), out),
@@ -434,13 +461,22 @@ pub(crate) fn read_builtin(
             quote_json(&asset_to_string(amount, symbol), out);
         }
         "bitset" => {
-            let bits = r.varuint32()? as usize;
+            let bits = r.varuint32_with_mode(strict_read)? as usize;
             let byte_len = bits.div_ceil(8);
             quote_json(&bitset_to_string(bits, r.read(byte_len)?), out);
         }
-        "public_key" => quote_json(&read_key_like(r, KeyKind::Public)?, out),
-        "private_key" => quote_json(&read_key_like(r, KeyKind::Private)?, out),
-        "signature" => quote_json(&read_key_like(r, KeyKind::Signature)?, out),
+        "public_key" => quote_json(
+            &read_key_like_with_config(r, KeyKind::Public, &opts.keys, strict_read)?,
+            out,
+        ),
+        "private_key" => quote_json(
+            &read_key_like_with_config(r, KeyKind::Private, &opts.keys, strict_read)?,
+            out,
+        ),
+        "signature" => quote_json(
+            &read_key_like_with_config(r, KeyKind::Signature, &opts.keys, strict_read)?,
+            out,
+        ),
         _ => return Err(format!("unsupported builtin type \"{}\"", type_name)),
     }
     Ok(())

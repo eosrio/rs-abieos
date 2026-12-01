@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 use super::abi_def::{AbiDef, EnumDef, EnumValueDef, FieldDef, StructDef};
 use super::builtins::{BUILTINS, read_builtin, write_builtin};
+use super::config::CodecOptions;
 use super::fnv::{FnvMap, fnv_map_with_capacity};
 use super::istr::IStr;
 use super::json::{Json, parse_json, quote_json};
@@ -69,6 +70,7 @@ pub(crate) struct Abi {
     table_names: Option<FnvMap<IStr, IStr>>,
     pub(crate) action_result_types: FnvMap<u64, IStr>,
     types: FnvMap<IStr, TypeKind>,
+    options: CodecOptions,
 }
 
 /// The builtin type table never changes, so build it once and clone it
@@ -111,7 +113,18 @@ impl Abi {
             table_names: None,
             action_result_types: FnvMap::default(),
             types: FnvMap::default(),
+            options: CodecOptions::default(),
         }
+    }
+
+    pub(crate) fn options(&self) -> &CodecOptions {
+        &self.options
+    }
+
+    pub(crate) fn set_options(&mut self, options: CodecOptions) -> Result<(), String> {
+        options.validate()?;
+        self.options = options;
+        Ok(())
     }
 
     /// Resolve a type name against this ABI's own types, falling back to the
@@ -154,6 +167,7 @@ impl Abi {
             types: fnv_map_with_capacity(
                 def.types.len() + def.structs.len() + def.variants.len() + def.enums.len(),
             ),
+            options: CodecOptions::default(),
         };
         for t in &def.types {
             if t.new_type_name.is_empty() {
@@ -377,6 +391,23 @@ impl Abi {
         reorderable: bool,
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
+        self.json_to_bin_with_strict_write(
+            type_name,
+            json,
+            reorderable,
+            self.options.strict_write,
+            out,
+        )
+    }
+
+    pub(crate) fn json_to_bin_with_strict_write(
+        &mut self,
+        type_name: &str,
+        json: &str,
+        reorderable: bool,
+        strict_write: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         self.ensure_type(type_name, 0)?;
         let value = parse_json(json)?;
         out.clear();
@@ -388,11 +419,13 @@ impl Abi {
             &mut w,
             true,
             reorderable,
+            strict_write,
             &mut skipped_extension,
         )?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_json_value(
         &mut self,
         type_name: &str,
@@ -400,6 +433,7 @@ impl Abi {
         w: &mut Writer,
         allow_extensions: bool,
         reorderable: bool,
+        strict_write: bool,
         skipped_extension: &mut bool,
     ) -> Result<(), String> {
         if let Some(TypeKind::Alias(target)) = self.types.get(type_name).cloned() {
@@ -409,6 +443,7 @@ impl Abi {
                 w,
                 allow_extensions,
                 reorderable,
+                strict_write,
                 skipped_extension,
             );
         }
@@ -419,6 +454,7 @@ impl Abi {
                 w,
                 allow_extensions,
                 reorderable,
+                strict_write,
                 skipped_extension,
             ),
             TypeKind::Optional(base) => {
@@ -432,6 +468,7 @@ impl Abi {
                         w,
                         allow_extensions,
                         reorderable,
+                        strict_write,
                         skipped_extension,
                     )?;
                 }
@@ -443,13 +480,22 @@ impl Abi {
                 w,
                 allow_extensions,
                 reorderable,
+                strict_write,
                 skipped_extension,
             ),
             TypeKind::Array(base) => {
                 let arr = value.as_array()?;
                 w.varuint32(arr.len() as u32);
                 for item in arr {
-                    self.write_json_value(&base, item, w, false, reorderable, skipped_extension)?;
+                    self.write_json_value(
+                        &base,
+                        item,
+                        w,
+                        false,
+                        reorderable,
+                        strict_write,
+                        skipped_extension,
+                    )?;
                 }
                 Ok(())
             }
@@ -459,13 +505,26 @@ impl Abi {
                     return Err("incorrect size for fixed array".into());
                 }
                 for item in arr {
-                    self.write_json_value(&base, item, w, false, reorderable, skipped_extension)?;
+                    self.write_json_value(
+                        &base,
+                        item,
+                        w,
+                        false,
+                        reorderable,
+                        strict_write,
+                        skipped_extension,
+                    )?;
                 }
                 Ok(())
             }
-            TypeKind::Struct(fields) => {
-                self.write_struct_json(&fields, value, w, allow_extensions, reorderable)
-            }
+            TypeKind::Struct(fields) => self.write_struct_json(
+                &fields,
+                value,
+                w,
+                allow_extensions,
+                reorderable,
+                strict_write,
+            ),
             TypeKind::Variant(types) => {
                 let arr = value.as_array()?;
                 if arr.len() != 2 {
@@ -483,6 +542,7 @@ impl Abi {
                     w,
                     allow_extensions,
                     reorderable,
+                    strict_write,
                     skipped_extension,
                 )
             }
@@ -491,32 +551,47 @@ impl Abi {
                 // Numeric tokens must retain their underlying integer value,
                 // even if a member has the same spelling or numeric suffix.
                 if matches!(value, Json::Number(_)) {
-                    return write_builtin(&enum_def.type_name, value, w);
+                    return write_builtin(
+                        &enum_def.type_name,
+                        value,
+                        w,
+                        &self.options,
+                        strict_write,
+                    );
                 }
                 let s = value.as_str_like()?;
                 match find_enum_member_by_name(&enum_def.values, s) {
                     Ok(Some(member_val)) => {
                         let num_json =
                             Json::String(std::borrow::Cow::Owned(member_val.to_string()));
-                        write_builtin(&enum_def.type_name, &num_json, w)
+                        write_builtin(
+                            &enum_def.type_name,
+                            &num_json,
+                            w,
+                            &self.options,
+                            strict_write,
+                        )
                     }
                     Err(()) => Err(format!(
                         "Unknown or ambiguous enum value '{}' for enum '{}'",
                         s, enum_def.name
                     )),
-                    Ok(None) => write_builtin(&enum_def.type_name, value, w).map_err(|e| {
-                        if e == "Expected integer" {
-                            format!(
-                                "Unknown or ambiguous enum value '{}' for enum '{}'",
-                                s, enum_def.name
-                            )
-                        } else {
-                            e
-                        }
-                    }),
+                    Ok(None) => {
+                        write_builtin(&enum_def.type_name, value, w, &self.options, strict_write)
+                            .map_err(|e| {
+                                if e == "Expected integer" {
+                                    format!(
+                                        "Unknown or ambiguous enum value '{}' for enum '{}'",
+                                        s, enum_def.name
+                                    )
+                                } else {
+                                    e
+                                }
+                            })
+                    }
                 }
             }
-            TypeKind::Builtin => write_builtin(type_name, value, w),
+            TypeKind::Builtin => write_builtin(type_name, value, w, &self.options, strict_write),
         }
     }
 
@@ -527,8 +602,17 @@ impl Abi {
         w: &mut Writer,
         allow_extensions: bool,
         reorderable: bool,
+        strict_write: bool,
     ) -> Result<(), String> {
         let obj = value.as_object()?;
+        if strict_write {
+            let mut input_keys = BTreeSet::new();
+            for (k, _) in obj {
+                if !input_keys.insert(k.as_ref()) {
+                    return Err(format!("Duplicate field \"{}\"", k));
+                }
+            }
+        }
         let mut skipped = false;
         let mut seen = BTreeSet::new();
         for (idx, field) in fields.iter().enumerate() {
@@ -562,14 +646,15 @@ impl Abi {
                 w,
                 field_allow,
                 reorderable,
+                strict_write,
                 &mut skipped,
             )?;
         }
-        // In reorderable mode, C++ does not check for extra fields: the
+        // In reorderable lenient mode, C++ does not check for extra fields: the
         // jvalue_to_bin path iterates over struct fields and looks each up in
-        // the std::map, silently ignoring any extra keys.  Only the ordered
-        // (streaming SAX) path rejects unexpected fields.
-        if !reorderable && obj.iter().any(|(k, _)| !seen.contains(k.as_ref())) {
+        // the std::map, silently ignoring any extra keys.  Ordered (streaming
+        // SAX) mode and strict_write mode reject unexpected extra fields.
+        if (!reorderable || strict_write) && obj.iter().any(|(k, _)| !seen.contains(k.as_ref())) {
             return Err("Unexpected field".into());
         }
         Ok(())
@@ -588,9 +673,26 @@ impl Abi {
         data: &[u8],
         out: &mut String,
     ) -> Result<(), String> {
+        self.bin_to_json_into_with_strict_read(type_name, data, self.options.strict_read, out)
+    }
+
+    pub(crate) fn bin_to_json_into_with_strict_read(
+        &mut self,
+        type_name: &str,
+        data: &[u8],
+        strict_read: bool,
+        out: &mut String,
+    ) -> Result<(), String> {
         out.clear();
         let mut r = Reader::new(data);
-        self.read_json_value(type_name, &mut r, out, true)
+        self.read_json_value(type_name, &mut r, out, true, strict_read)?;
+        if strict_read && r.remaining() != 0 {
+            return Err(format!(
+                "trailing bytes in binary payload: {} bytes remaining",
+                r.remaining()
+            ));
+        }
+        Ok(())
     }
 
     fn read_json_value(
@@ -599,29 +701,40 @@ impl Abi {
         r: &mut Reader,
         out: &mut String,
         allow_extensions: bool,
+        strict_read: bool,
     ) -> Result<(), String> {
         if let Some(TypeKind::Alias(target)) = self.types.get(type_name).cloned() {
-            return self.read_json_value(&target, r, out, allow_extensions);
+            return self.read_json_value(&target, r, out, allow_extensions, strict_read);
         }
         match self.ensure_type(type_name, 0)? {
-            TypeKind::Alias(target) => self.read_json_value(&target, r, out, allow_extensions),
+            TypeKind::Alias(target) => {
+                self.read_json_value(&target, r, out, allow_extensions, strict_read)
+            }
             TypeKind::Optional(base) => {
-                if r.byte()? == 0 {
+                let flag = r.byte()?;
+                if strict_read && flag > 1 {
+                    return Err(format!(
+                        "invalid optional flag 0x{flag:02x} (expected 0 or 1)"
+                    ));
+                }
+                if flag == 0 {
                     out.push_str("null");
                 } else {
-                    self.read_json_value(&base, r, out, allow_extensions)?;
+                    self.read_json_value(&base, r, out, allow_extensions, strict_read)?;
                 }
                 Ok(())
             }
-            TypeKind::Extension(base) => self.read_json_value(&base, r, out, allow_extensions),
+            TypeKind::Extension(base) => {
+                self.read_json_value(&base, r, out, allow_extensions, strict_read)
+            }
             TypeKind::Array(base) => {
-                let len = r.varuint32()? as usize;
+                let len = r.varuint32_with_mode(strict_read)? as usize;
                 out.push('[');
                 for i in 0..len {
                     if i != 0 {
                         out.push(',');
                     }
-                    self.read_json_value(&base, r, out, false)?;
+                    self.read_json_value(&base, r, out, false, strict_read)?;
                 }
                 out.push(']');
                 Ok(())
@@ -632,7 +745,7 @@ impl Abi {
                     if i != 0 {
                         out.push(',');
                     }
-                    self.read_json_value(&base, r, out, false)?;
+                    self.read_json_value(&base, r, out, false, strict_read)?;
                 }
                 out.push(']');
                 Ok(())
@@ -661,13 +774,14 @@ impl Abi {
                         r,
                         out,
                         allow_extensions && idx + 1 == fields.len(),
+                        strict_read,
                     )?;
                 }
                 out.push('}');
                 Ok(())
             }
             TypeKind::Variant(types) => {
-                let idx = r.varuint32()? as usize;
+                let idx = r.varuint32_with_mode(strict_read)? as usize;
                 let ty = types
                     .get(idx)
                     .ok_or_else(|| "bad variant index".to_string())?
@@ -675,7 +789,7 @@ impl Abi {
                 out.push('[');
                 quote_json(&ty, out);
                 out.push(',');
-                self.read_json_value(&ty, r, out, allow_extensions)?;
+                self.read_json_value(&ty, r, out, allow_extensions, strict_read)?;
                 out.push(']');
                 Ok(())
             }
@@ -746,7 +860,7 @@ impl Abi {
                 }
                 Ok(())
             }
-            TypeKind::Builtin => read_builtin(type_name, r, out),
+            TypeKind::Builtin => read_builtin(type_name, r, out, &self.options, strict_read),
         }
     }
 }
