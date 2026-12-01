@@ -1,3 +1,5 @@
+use super::config::{ExtendedKeyEncoding, ExtendedKeyType, KeyFormatConfig};
+use super::hex::{hex_decode, hex_encode};
 use super::stream::{Reader, Writer};
 
 #[derive(Clone, Copy)]
@@ -7,36 +9,140 @@ pub(crate) enum KeyKind {
     Signature,
 }
 
-pub(crate) fn write_key_like(s: &str, w: &mut Writer, kind: KeyKind) -> Result<(), String> {
+fn strip_typed_base<'a>(s: &'a str, base_prefix: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(base_prefix)?;
+    rest.strip_prefix('_')
+}
+
+fn find_extended_by_tag<'a>(
+    after_base: &'a str,
+    cfg: &'a KeyFormatConfig,
+    kind: KeyKind,
+) -> Option<(&'a ExtendedKeyType, &'a str, usize)> {
+    for ext in &cfg.extended_types {
+        if let Some(rest) = after_base
+            .strip_prefix(ext.tag.as_str())
+            .and_then(|r| r.strip_prefix('_'))
+        {
+            let expected_len = match kind {
+                KeyKind::Public => ext.public_key_len,
+                KeyKind::Private => ext.private_key_len,
+                KeyKind::Signature => ext.signature_len,
+            };
+            if let Some(len) = expected_len {
+                return Some((ext, rest, len));
+            }
+        }
+    }
+    None
+}
+
+fn write_extended_key(
+    ext: &ExtendedKeyType,
+    body: &str,
+    expected_len: usize,
+    w: &mut Writer,
+) -> Result<(), String> {
+    let decoded = match ext.encoding {
+        ExtendedKeyEncoding::Base58Ripemd160 => {
+            let mut raw = base58_decode(body)?;
+            if raw.len() < 4 {
+                return Err("expected key".into());
+            }
+            let checksum = raw.split_off(raw.len() - 4);
+            if raw.len() != expected_len {
+                return Err("key has invalid size".into());
+            }
+            let digest = ripemd160_with_suffix(&raw, ext.tag.as_bytes());
+            if checksum != digest[..4] {
+                return Err("expected key".into());
+            }
+            raw
+        }
+        ExtendedKeyEncoding::Base58Raw => {
+            let raw = base58_decode(body)?;
+            if raw.len() != expected_len {
+                return Err("key has invalid size".into());
+            }
+            raw
+        }
+        ExtendedKeyEncoding::Hex { .. } => {
+            let hex_body = body
+                .strip_prefix("0x")
+                .or_else(|| body.strip_prefix("0X"))
+                .unwrap_or(body);
+            let raw = hex_decode(hex_body)?;
+            if raw.len() != expected_len {
+                return Err("key has invalid size".into());
+            }
+            raw
+        }
+    };
+    w.varuint32(ext.variant_index);
+    w.write(&decoded);
+    Ok(())
+}
+
+pub(crate) fn write_key_like_with_config(
+    s: &str,
+    w: &mut Writer,
+    kind: KeyKind,
+    cfg: &KeyFormatConfig,
+) -> Result<(), String> {
     let (idx, body, suffix, fixed_len, legacy_wif) = match kind {
-        KeyKind::Public if let Some(rest) = s.strip_prefix("EOS") => (0, rest, "", Some(33), false),
-        KeyKind::Public if let Some(rest) = s.strip_prefix("PUB_K1_") => {
-            (0, rest, "K1", Some(33), false)
+        KeyKind::Public => {
+            if let Some(after_base) = strip_typed_base(s, &cfg.public_base_prefix) {
+                if let Some(rest) = after_base.strip_prefix("K1_") {
+                    (0, rest, "K1", Some(33), false)
+                } else if let Some(rest) = after_base.strip_prefix("R1_") {
+                    (1, rest, "R1", Some(33), false)
+                } else if let Some(rest) = after_base.strip_prefix("WA_") {
+                    (2, rest, "WA", None, false)
+                } else if let Some((ext, rest, len)) = find_extended_by_tag(after_base, cfg, kind) {
+                    return write_extended_key(ext, rest, len, w);
+                } else {
+                    return Err("unrecognized key format".into());
+                }
+            } else if !cfg.legacy_public_prefix.is_empty()
+                && let Some(rest) = s.strip_prefix(cfg.legacy_public_prefix.as_str())
+            {
+                (0, rest, "", Some(33), false)
+            } else {
+                return Err("unrecognized key format".into());
+            }
         }
-        KeyKind::Public if let Some(rest) = s.strip_prefix("PUB_R1_") => {
-            (1, rest, "R1", Some(33), false)
+        KeyKind::Private => {
+            if let Some(after_base) = strip_typed_base(s, &cfg.private_base_prefix) {
+                if let Some(rest) = after_base.strip_prefix("K1_") {
+                    (0, rest, "K1", Some(32), false)
+                } else if let Some(rest) = after_base.strip_prefix("R1_") {
+                    (1, rest, "R1", Some(32), false)
+                } else if let Some((ext, rest, len)) = find_extended_by_tag(after_base, cfg, kind) {
+                    return write_extended_key(ext, rest, len, w);
+                } else {
+                    return Err("expected private_key".into());
+                }
+            } else {
+                (0, s, "", Some(32), true)
+            }
         }
-        KeyKind::Public if let Some(rest) = s.strip_prefix("PUB_WA_") => {
-            (2, rest, "WA", None, false)
+        KeyKind::Signature => {
+            if let Some(after_base) = strip_typed_base(s, &cfg.signature_base_prefix) {
+                if let Some(rest) = after_base.strip_prefix("K1_") {
+                    (0, rest, "K1", Some(65), false)
+                } else if let Some(rest) = after_base.strip_prefix("R1_") {
+                    (1, rest, "R1", Some(65), false)
+                } else if let Some(rest) = after_base.strip_prefix("WA_") {
+                    (2, rest, "WA", None, false)
+                } else if let Some((ext, rest, len)) = find_extended_by_tag(after_base, cfg, kind) {
+                    return write_extended_key(ext, rest, len, w);
+                } else {
+                    return Err("unrecognized key format".into());
+                }
+            } else {
+                return Err("unrecognized key format".into());
+            }
         }
-        KeyKind::Private if let Some(rest) = s.strip_prefix("PVT_K1_") => {
-            (0, rest, "K1", Some(32), false)
-        }
-        KeyKind::Private if let Some(rest) = s.strip_prefix("PVT_R1_") => {
-            (1, rest, "R1", Some(32), false)
-        }
-        KeyKind::Private if s.starts_with("PVT_") => return Err("expected private_key".into()),
-        KeyKind::Private => (0, s, "", Some(32), true),
-        KeyKind::Signature if let Some(rest) = s.strip_prefix("SIG_K1_") => {
-            (0, rest, "K1", Some(65), false)
-        }
-        KeyKind::Signature if let Some(rest) = s.strip_prefix("SIG_R1_") => {
-            (1, rest, "R1", Some(65), false)
-        }
-        KeyKind::Signature if let Some(rest) = s.strip_prefix("SIG_WA_") => {
-            (2, rest, "WA", None, false)
-        }
-        _ => return Err("unrecognized key format".into()),
     };
     let mut decoded = base58_decode(body)?;
     if decoded.len() < 4 {
@@ -64,8 +170,47 @@ pub(crate) fn write_key_like(s: &str, w: &mut Writer, kind: KeyKind) -> Result<(
     Ok(())
 }
 
-pub(crate) fn read_key_like(r: &mut Reader, kind: KeyKind) -> Result<String, String> {
-    let idx = r.varuint32()?;
+pub(crate) fn read_key_like_with_config(
+    r: &mut Reader,
+    kind: KeyKind,
+    cfg: &KeyFormatConfig,
+    strict_read: bool,
+) -> Result<String, String> {
+    let idx = r.varuint32_with_mode(strict_read)?;
+    if idx >= 3 {
+        let Some(ext) = cfg
+            .extended_types
+            .iter()
+            .find(|ext| ext.variant_index == idx)
+        else {
+            return Err("bad variant index".into());
+        };
+        let (base_prefix, expected_len) = match kind {
+            KeyKind::Public => (&cfg.public_base_prefix, ext.public_key_len),
+            KeyKind::Private => (&cfg.private_base_prefix, ext.private_key_len),
+            KeyKind::Signature => (&cfg.signature_base_prefix, ext.signature_len),
+        };
+        let Some(len) = expected_len else {
+            return Err("bad variant index".into());
+        };
+        let body = r.read(len)?;
+        let encoded = match ext.encoding {
+            ExtendedKeyEncoding::Base58Ripemd160 => {
+                base58_encode_with_checksum(body, ext.tag.as_bytes())
+            }
+            ExtendedKeyEncoding::Base58Raw => base58_encode(body),
+            ExtendedKeyEncoding::Hex { emit_0x_prefix } => {
+                let hex_str = hex_encode(body).to_ascii_lowercase();
+                if emit_0x_prefix {
+                    format!("0x{hex_str}")
+                } else {
+                    hex_str
+                }
+            }
+        };
+        return Ok(format!("{base_prefix}_{}_{encoded}", ext.tag));
+    }
+
     let len = match (kind, idx) {
         (KeyKind::Public, 0 | 1) => 33,
         (KeyKind::Private, 0 | 1) => 32,
@@ -73,7 +218,7 @@ pub(crate) fn read_key_like(r: &mut Reader, kind: KeyKind) -> Result<String, Str
         (KeyKind::Public, 2) => {
             let key = r.read(33)?.to_vec();
             let presence = r.byte()?;
-            let rpid = r.string()?;
+            let rpid = r.string_with_mode(strict_read)?;
             let mut body = key;
             body.push(presence);
             let mut buf = Vec::new();
@@ -81,14 +226,15 @@ pub(crate) fn read_key_like(r: &mut Reader, kind: KeyKind) -> Result<String, Str
             tmp.string(&rpid);
             body.extend(buf);
             return Ok(format!(
-                "PUB_WA_{}",
+                "{}_WA_{}",
+                cfg.public_base_prefix,
                 base58_encode_with_checksum(&body, b"WA")
             ));
         }
         (KeyKind::Signature, 2) => {
             let sig = r.read(65)?.to_vec();
-            let auth = r.bytes_vec()?;
-            let client = r.string()?;
+            let auth = r.bytes_vec_with_mode(strict_read)?;
+            let client = r.string_with_mode(strict_read)?;
             let mut body = sig;
             let mut buf = Vec::new();
             let mut tmp = Writer::new(&mut buf);
@@ -96,25 +242,35 @@ pub(crate) fn read_key_like(r: &mut Reader, kind: KeyKind) -> Result<String, Str
             tmp.string(&client);
             body.extend(buf);
             return Ok(format!(
-                "SIG_WA_{}",
+                "{}_WA_{}",
+                cfg.signature_base_prefix,
                 base58_encode_with_checksum(&body, b"WA")
             ));
         }
         _ => return Err("bad variant index".into()),
     };
     let body = r.read(len)?.to_vec();
-    let (prefix, suffix) = match (kind, idx) {
-        (KeyKind::Public, 0) => ("PUB_K1_", b"K1".as_slice()),
-        (KeyKind::Public, 1) => ("PUB_R1_", b"R1".as_slice()),
-        (KeyKind::Private, 0) => ("PVT_K1_", b"K1".as_slice()),
-        (KeyKind::Private, 1) => ("PVT_R1_", b"R1".as_slice()),
-        (KeyKind::Signature, 0) => ("SIG_K1_", b"K1".as_slice()),
-        (KeyKind::Signature, 1) => ("SIG_R1_", b"R1".as_slice()),
-        _ => ("", b"".as_slice()),
+    if matches!((kind, idx), (KeyKind::Public, 0))
+        && cfg.emit_legacy_k1
+        && !cfg.legacy_public_prefix.is_empty()
+    {
+        return Ok(format!(
+            "{}{}",
+            cfg.legacy_public_prefix,
+            base58_encode_with_checksum(&body, b"")
+        ));
+    }
+    let (base, tag, suffix) = match (kind, idx) {
+        (KeyKind::Public, 0) => (&cfg.public_base_prefix, "K1", b"K1".as_slice()),
+        (KeyKind::Public, 1) => (&cfg.public_base_prefix, "R1", b"R1".as_slice()),
+        (KeyKind::Private, 0) => (&cfg.private_base_prefix, "K1", b"K1".as_slice()),
+        (KeyKind::Private, 1) => (&cfg.private_base_prefix, "R1", b"R1".as_slice()),
+        (KeyKind::Signature, 0) => (&cfg.signature_base_prefix, "K1", b"K1".as_slice()),
+        (KeyKind::Signature, 1) => (&cfg.signature_base_prefix, "R1", b"R1".as_slice()),
+        _ => return Err("bad variant index".into()),
     };
     Ok(format!(
-        "{}{}",
-        prefix,
+        "{base}_{tag}_{}",
         base58_encode_with_checksum(&body, suffix)
     ))
 }

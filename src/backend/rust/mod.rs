@@ -1,6 +1,10 @@
 mod abi;
 mod abi_def;
+mod config;
 mod handle;
+pub use config::{
+    BlockTimestampConfig, CodecOptions, ExtendedKeyEncoding, ExtendedKeyType, KeyFormatConfig,
+};
 pub use handle::AbiHandle;
 mod abi_json;
 mod builtins;

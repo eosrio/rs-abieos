@@ -127,8 +127,36 @@ impl<'a> Reader<'a> {
             }
         }
     }
-    pub(crate) fn string(&mut self) -> Result<String, String> {
-        let len = self.varuint32()? as usize;
+    pub(crate) fn varuint32_strict(&mut self) -> Result<u32, String> {
+        let mut v = 0u32;
+        let mut shift = 0;
+        loop {
+            if shift >= 35 {
+                return Err("invalid variable-length unsigned integer".into());
+            }
+            let b = self.byte()?;
+            if shift == 28 && (b & 0xf0) != 0 {
+                return Err("varuint32 exceeds u32::MAX".into());
+            }
+            if shift > 0 && b == 0 {
+                return Err("non-canonical overlong varuint32".into());
+            }
+            v |= ((b & 0x7f) as u32) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+    }
+    pub(crate) fn varuint32_with_mode(&mut self, strict: bool) -> Result<u32, String> {
+        if strict {
+            self.varuint32_strict()
+        } else {
+            self.varuint32()
+        }
+    }
+    pub(crate) fn string_with_mode(&mut self, strict: bool) -> Result<String, String> {
+        let len = self.varuint32_with_mode(strict)? as usize;
         let bytes = self.read(len)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| "Invalid encoding in string".into())
     }
@@ -139,7 +167,10 @@ impl<'a> Reader<'a> {
         Ok(super::istr::IStr::from(s))
     }
     pub(crate) fn bytes_vec(&mut self) -> Result<Vec<u8>, String> {
-        let len = self.varuint32()? as usize;
+        self.bytes_vec_with_mode(false)
+    }
+    pub(crate) fn bytes_vec_with_mode(&mut self, strict: bool) -> Result<Vec<u8>, String> {
+        let len = self.varuint32_with_mode(strict)? as usize;
         Ok(self.read(len)?.to_vec())
     }
 }
